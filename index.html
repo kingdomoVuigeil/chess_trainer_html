@@ -423,8 +423,92 @@
       const difficultySelect = document.getElementById('difficulty');
       // The AI always plays black in this trainer
       const aiColor = 'b';
-      // Piece values used for simple material evaluation (pawns, knights/bishops, rooks, queens, king)
-      const pieceValues = { p: 1, n: 3, b: 3, r: 5, q: 9, k: 0 };
+      // Piece base values and positional bonus tables.  To make the computer opponent
+      // stronger, we use larger base values (in centipawns) and piece‑square tables
+      // that reward good piece placement.  These tables are defined from White’s
+      // perspective: the top of the board (row 0) corresponds to the eighth rank,
+      // so we mirror the row index for White pieces during evaluation.  Values
+      // were derived from commonly used heuristics in open source engines and
+      // encourage central control, piece activity and king safety.
+      const pieceBaseValue = {
+        p: 100,  // pawn
+        n: 320,  // knight
+        b: 330,  // bishop
+        r: 500,  // rook
+        q: 900,  // queen
+        k: 20000 // king – high value to prioritise king safety
+      };
+
+      // Piece‑square tables (64‑element arrays) for each piece type.  These
+      // numbers adjust the evaluation based on a piece’s position on the board.
+      const pieceSquareTables = {
+        // Pawns are more valuable in the centre and on advanced ranks.
+        p: [
+          0,   0,   0,   0,   0,   0,   0,   0,
+          5,  10,  10, -20, -20, 10,  10,  5,
+          5,  -5, -10,  0,   0, -10,  -5,  5,
+          0,   0,   0,  20,  20,  0,   0,   0,
+          5,   5,  10,  25,  25, 10,   5,   5,
+         10,  10,  20,  30,  30, 20,  10,  10,
+         50,  50,  50,  50,  50, 50,  50,  50,
+          0,   0,   0,   0,   0,  0,   0,   0
+        ],
+        // Knights prefer the centre and avoid the edges.
+        n: [
+         -50, -40, -30, -30, -30, -30, -40, -50,
+         -40, -20,   0,   0,   0,   0, -20, -40,
+         -30,   0,  10,  15,  15, 10,   0, -30,
+         -30,   5,  15,  20,  20, 15,   5, -30,
+         -30,   0,  15,  20,  20, 15,   0, -30,
+         -30,   5,  10,  15,  15, 10,   5, -30,
+         -40, -20,   0,   5,   5,  0, -20, -40,
+         -50, -40, -30, -30, -30, -30, -40, -50
+        ],
+        // Bishops like long diagonals and central squares.
+        b: [
+         -20, -10, -10, -10, -10, -10, -10, -20,
+         -10,   0,   0,   0,   0,   0,   0, -10,
+         -10,   0,   5,  10,  10,   5,   0, -10,
+         -10,   5,   5,  10,  10,   5,   5, -10,
+         -10,   0,  10,  10,  10, 10,   0, -10,
+         -10,  10,  10,  10,  10, 10,  10, -10,
+         -10,   5,   0,   0,   0,   0,   5, -10,
+         -20, -10, -10, -10, -10, -10, -10, -20
+        ],
+        // Rooks value open files and the seventh rank.
+        r: [
+           0,   0,   0,   0,   0,   0,   0,   0,
+           5,  10,  10,  10,  10,  10,  10,   5,
+          -5,   0,   0,   0,   0,   0,   0,  -5,
+          -5,   0,   0,   0,   0,   0,   0,  -5,
+          -5,   0,   0,   0,   0,   0,   0,  -5,
+          -5,   0,   0,   0,   0,   0,   0,  -5,
+          -5,   0,   0,   0,   0,   0,   0,  -5,
+           0,   0,   0,   5,   5,   0,   0,   0
+        ],
+        // Queens combine rook and bishop characteristics.
+        q: [
+         -20, -10, -10,  -5,  -5, -10, -10, -20,
+         -10,   0,   0,   0,   0,   0,   0, -10,
+         -10,   0,   5,   5,   5,   5,   0, -10,
+          -5,   0,   5,   5,   5,   5,   0,  -5,
+           0,   0,   5,   5,   5,   5,   0,  -5,
+         -10,   5,   5,   5,   5,   5,   0, -10,
+         -10,   0,   5,   0,   0,   0,   0, -10,
+         -20, -10, -10,  -5,  -5, -10, -10, -20
+        ],
+        // King in the middlegame: encourage safety behind pawns.
+        k: [
+         -30, -40, -40, -50, -50, -40, -40, -30,
+         -30, -40, -40, -50, -50, -40, -40, -30,
+         -30, -40, -40, -50, -50, -40, -40, -30,
+         -30, -40, -40, -50, -50, -40, -40, -30,
+         -20, -30, -30, -40, -40, -30, -30, -20,
+         -10, -20, -20, -20, -20, -20, -20, -10,
+          20,  20,   0,   0,   0,   0,  20,  20,
+          20,  30,  10,   0,   0,  10,  30,  20
+        ]
+      };
 
       // Track whether the board is visible or not.
       let boardVisible = false;
@@ -502,12 +586,23 @@
         }
         let total = 0;
         const boardState = chess.board();
+        // Evaluate material and positional bonuses from the perspective of the AI colour.
         for (let r = 0; r < boardState.length; r++) {
           for (let c = 0; c < boardState[r].length; c++) {
             const piece = boardState[r][c];
             if (piece) {
-              const value = pieceValues[piece.type];
-              total += piece.color === aiColor ? value : -value;
+              // Base material value (centipawns)
+              const base = pieceBaseValue[piece.type];
+              // Determine row index for piece‑square table.  The tables are defined
+              // from White’s perspective, with rank 8 at row 0 in boardState.  To
+              // correctly orient white pieces, mirror the row index; black pieces
+              // retain their row.
+              const rowIndex = piece.color === 'w' ? 7 - r : r;
+              const index = rowIndex * 8 + c;
+              const positional = pieceSquareTables[piece.type][index];
+              // Determine sign: +1 for AI pieces, -1 for opponent pieces
+              const sign = piece.color === aiColor ? 1 : -1;
+              total += sign * (base + positional);
             }
           }
         }
@@ -580,7 +675,10 @@
       // Have the AI play a move after the human has moved. This function runs asynchronously
       // to keep the UI responsive.
       function makeAIMove() {
-        const depth = parseInt(difficultySelect.value, 10);
+        // Map difficulty levels to search depths.  Deeper search yields stronger play.
+        const difficultyLevel = parseInt(difficultySelect.value, 10);
+        const depthMap = { 1: 2, 2: 3, 3: 4 };
+        const depth = depthMap[difficultyLevel] || 2;
         setTimeout(() => {
           const bestMove = findBestMove(depth);
           if (bestMove) {
